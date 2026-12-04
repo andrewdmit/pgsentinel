@@ -211,13 +211,8 @@ extension. `pg_blocking_pids()` reports on a session's whole lock group (a
 parallel leader and its workers) and finds nothing unless some member waits on
 a heavyweight lock, so it is called only for the sessions of such groups.
 
-Switching to the direct calls did not change the columns of
-`pg_active_session_history` or the extension's configuration. One value
-behaves differently: with `compute_query_id = off`,
-`pg_stat_activity.query_id` is empty, and `queryid` now falls back to the id
-`pgsentinel` computes in its own parse hook instead of being reported as `0`.
-With `compute_query_id = on` — the setting that makes `queryid` joinable to
-`pg_stat_statements` — the value is unchanged.
+Switching to the direct calls did not change the columns, values, or
+configuration of `pg_active_session_history`.
 
 #### Sampling overhead
 
@@ -246,8 +241,8 @@ calls, 200 × 207 plus two per row.
 
 Two further choices keep the direct path's cost down. Each cycle the worker
 looks up its schema with a catalog query; it keeps the plan of that query
-rather than parsing and planning it again, and runs it only when
-`pg_stat_statements_history` needs the schema. And it skips
+rather than parsing and planning it again, and skips both the query and
+`SPI_connect()` when `pg_stat_statements_history` is off. And it skips
 `pg_blocking_pids()` for sessions that can't be blocked. According to
 `lock.c` in PostgreSQL 10 through 19, each call takes `ProcArrayLock` and all
 16 lock manager partition locks in shared mode, which holds off backends that
@@ -261,7 +256,7 @@ matters on instances with many active sessions, on machines that are already
 CPU bound, or where the periodic planner work of the old statement was itself
 the problem.
 
-[^1]: When `pg_stat_activity.query_id` is not available — before PostgreSQL 14, or with `compute_query_id = off` — `queryid` falls back to the id from `get_parsedinfo()` and therefore matches `nested_queryid`.
+[^1]: Before PostgreSQL 16, `queryid` also comes from `get_parsedinfo()` and therefore matches `nested_queryid`.
 
 `pgsentinel` also reports query statistics history through the `pg_stat_statements_history` view:
 

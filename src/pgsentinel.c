@@ -58,7 +58,6 @@
 #include "utils/tuplestore.h"
 #include "utils/array.h"
 #include "utils/fmgroids.h"
-#include "catalog/pg_type.h"
 /*
  * get_database_name() lives in commands/dbcommands.h up to PostgreSQL 18 and
  * in utils/lsyscache.h from 19 on; both headers exist on every supported
@@ -897,6 +896,7 @@ ash_prepare_store(TimestampTz ash_time, const int pid,
 /* One collected pg_stat_activity row, kept only for the duration of a tick. */
 typedef struct ashActivityRow
 {
+	bool			wanted;
 	int				pid;
 	int				leader_pid;
 	int				client_port;
@@ -908,20 +908,26 @@ typedef struct ashActivityRow
 	TimestampTz		xact_start;
 	TimestampTz		query_start;
 	TimestampTz		state_change;
+#if PG_VERSION_NUM >= 160000
 	uint64			query_id;
-	char		   *application_name;
-	char		   *wait_event_type;
-	char		   *wait_event;
-	char		   *state;
-	char		   *client_hostname;
-	char		   *client_addr;
-	char		   *backend_type;
-	char		   *top_level_query;
+#endif
+	const char	   *application_name;
+	const char	   *wait_event_type;
+	const char	   *wait_event;
+	const char	   *state;
+	const char	   *client_hostname;
+	const char	   *client_addr;
+	const char	   *backend_type;
+	const char	   *top_level_query;
 } ashActivityRow;
 
-/* Resolve a column of pg_stat_get_activity() by name; 0 when not present. */
+/*
+ * Resolve a column of pg_stat_get_activity() by name and verify its type OID;
+ * return 0 when the column is not present.  A mismatched type OID fails loudly
+ * instead of letting callers misinterpret raw Datum bits.
+ */
 static int
-ash_activity_attno(TupleDesc tupdesc, const char *name)
+ash_activity_attno(TupleDesc tupdesc, const char *name, Oid expected_type)
 {
 	int			i;
 
@@ -930,7 +936,13 @@ ash_activity_attno(TupleDesc tupdesc, const char *name)
 		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
 
 		if (!att->attisdropped && strcmp(NameStr(att->attname), name) == 0)
+		{
+			if (att->atttypid != expected_type)
+				elog(FATAL,
+					 "pgsentinel_nx: pg_stat_get_activity() column \"%s\" has unexpected type OID %u (expected %u)",
+					 name, att->atttypid, expected_type);
 			return att->attnum;
+		}
 	}
 	return 0;
 }
@@ -944,10 +956,6 @@ ash_activity_attno(TupleDesc tupdesc, const char *name)
  * match nothing and quietly collect an empty history.  Refuse to sample on
  * instead, the way the SPI sampler used to fail when its query stopped
  * matching pg_stat_activity.
- *
- * Columns that are genuinely optional across versions (backend_type before 10,
- * leader_pid before 13, query_id before 14) are not checked here; their
- * defaults are the intended behaviour.
  */
 static void
 ash_require_activity_attno(int attno, const char *name)
@@ -958,8 +966,8 @@ ash_require_activity_attno(int attno, const char *name)
 }
 
 /* Read a text column, returning def when the attribute is missing or NULL. */
-static char *
-ash_activity_text(TupleTableSlot *slot, int attno, char *def)
+static const char *
+ash_activity_text(TupleTableSlot *slot, int attno, const char *def)
 {
 	bool		isnull;
 	Datum		value;
@@ -979,7 +987,8 @@ ash_activity_text(TupleTableSlot *slot, int attno, char *def)
  * analysis stays inside pg_blocking_pids(); we only read its result.
  */
 static void
-ash_get_blockers(int pid, int *blocker_pid, int *blocker_count)
+ash_get_blockers(FmgrInfo *blocking_pids_flinfo, int pid,
+				 int *blocker_pid, int *blocker_count)
 {
 	Datum		result;
 	ArrayType  *arr;
@@ -990,20 +999,25 @@ ash_get_blockers(int pid, int *blocker_pid, int *blocker_count)
 	*blocker_pid = 0;
 	*blocker_count = 0;
 
-	result = OidFunctionCall1(F_PG_BLOCKING_PIDS, Int32GetDatum(pid));
+	result = FunctionCall1(blocking_pids_flinfo, Int32GetDatum(pid));
 	arr = DatumGetArrayTypeP(result);
 	if (arr == NULL)
 		return;
 
-	deconstruct_array(arr, INT4OID, sizeof(int32), true, 'i',
+	deconstruct_array(arr, INT4OID, sizeof(int32), true, TYPALIGN_INT,
 					  &elems, &nulls, &nelems);
 	*blocker_count = nelems;
 	if (nelems > 0 && !nulls[0])
 		*blocker_pid = DatumGetInt32(elems[0]);
+
+	pfree(elems);
+	pfree(nulls);
+	if ((Pointer) arr != DatumGetPointer(result))
+		pfree(arr);
 }
 
 /* Find the reported state of a pid among the rows collected this tick. */
-static char *
+static const char *
 ash_state_of_pid(ashActivityRow *rows, int nrows, int pid)
 {
 	int			i;
@@ -1099,6 +1113,10 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 	Tuplestorestate *tupstore;
 	TupleDesc		tupdesc = NULL;
 	TupleTableSlot *slot;
+	FmgrInfo		network_show_flinfo;
+	FmgrInfo		blocking_pids_flinfo;
+	bool			network_show_ready = false;
+	bool			blocking_pids_ready = false;
 	int				my_pid = MyProcPid;
 	ashActivityRow *rows;
 	int			   *lock_groups;
@@ -1124,37 +1142,43 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 					a_backend_xid,
 					a_backend_xmin,
 					a_backend_type,
-					a_leader_pid,
-					a_query_id;
+					a_leader_pid;
+#if PG_VERSION_NUM >= 160000
+	int				a_query_id;
+#endif
 
 	tupstore = ash_run_pg_stat_get_activity(&econtext, &tupdesc);
 	if (tupstore == NULL || tupdesc == NULL)
 	{
+		if (tupstore != NULL)
+			tuplestore_end(tupstore);
 		if (econtext != NULL)
 			FreeExprContext(econtext, true);
 		return;
 	}
 
-	a_datid = ash_activity_attno(tupdesc, "datid");
-	a_pid = ash_activity_attno(tupdesc, "pid");
-	a_usesysid = ash_activity_attno(tupdesc, "usesysid");
-	a_appname = ash_activity_attno(tupdesc, "application_name");
-	a_state = ash_activity_attno(tupdesc, "state");
-	a_query = ash_activity_attno(tupdesc, "query");
-	a_wetype = ash_activity_attno(tupdesc, "wait_event_type");
-	a_we = ash_activity_attno(tupdesc, "wait_event");
-	a_xact_start = ash_activity_attno(tupdesc, "xact_start");
-	a_query_start = ash_activity_attno(tupdesc, "query_start");
-	a_backend_start = ash_activity_attno(tupdesc, "backend_start");
-	a_state_change = ash_activity_attno(tupdesc, "state_change");
-	a_client_addr = ash_activity_attno(tupdesc, "client_addr");
-	a_client_hostname = ash_activity_attno(tupdesc, "client_hostname");
-	a_client_port = ash_activity_attno(tupdesc, "client_port");
-	a_backend_xid = ash_activity_attno(tupdesc, "backend_xid");
-	a_backend_xmin = ash_activity_attno(tupdesc, "backend_xmin");
-	a_backend_type = ash_activity_attno(tupdesc, "backend_type");
-	a_leader_pid = ash_activity_attno(tupdesc, "leader_pid");	/* >= 13 */
-	a_query_id = ash_activity_attno(tupdesc, "query_id");		/* >= 14 */
+	a_datid = ash_activity_attno(tupdesc, "datid", OIDOID);
+	a_pid = ash_activity_attno(tupdesc, "pid", INT4OID);
+	a_usesysid = ash_activity_attno(tupdesc, "usesysid", OIDOID);
+	a_appname = ash_activity_attno(tupdesc, "application_name", TEXTOID);
+	a_state = ash_activity_attno(tupdesc, "state", TEXTOID);
+	a_query = ash_activity_attno(tupdesc, "query", TEXTOID);
+	a_wetype = ash_activity_attno(tupdesc, "wait_event_type", TEXTOID);
+	a_we = ash_activity_attno(tupdesc, "wait_event", TEXTOID);
+	a_xact_start = ash_activity_attno(tupdesc, "xact_start", TIMESTAMPTZOID);
+	a_query_start = ash_activity_attno(tupdesc, "query_start", TIMESTAMPTZOID);
+	a_backend_start = ash_activity_attno(tupdesc, "backend_start", TIMESTAMPTZOID);
+	a_state_change = ash_activity_attno(tupdesc, "state_change", TIMESTAMPTZOID);
+	a_client_addr = ash_activity_attno(tupdesc, "client_addr", INETOID);
+	a_client_hostname = ash_activity_attno(tupdesc, "client_hostname", TEXTOID);
+	a_client_port = ash_activity_attno(tupdesc, "client_port", INT4OID);
+	a_backend_xid = ash_activity_attno(tupdesc, "backend_xid", XIDOID);
+	a_backend_xmin = ash_activity_attno(tupdesc, "backend_xmin", XIDOID);
+	a_backend_type = ash_activity_attno(tupdesc, "backend_type", TEXTOID);
+	a_leader_pid = ash_activity_attno(tupdesc, "leader_pid", INT4OID);	/* >= 13 */
+#if PG_VERSION_NUM >= 160000
+	a_query_id = ash_activity_attno(tupdesc, "query_id", INT8OID);		/* >= 14, used >= 16 */
+#endif
 
 	/* Everything below is expected on every version we build against. */
 	ash_require_activity_attno(a_datid, "datid");
@@ -1177,6 +1201,12 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 #if PG_VERSION_NUM >= 100000
 	ash_require_activity_attno(a_backend_type, "backend_type");
 #endif
+#if PG_VERSION_NUM >= 130000
+	ash_require_activity_attno(a_leader_pid, "leader_pid");
+#endif
+#if PG_VERSION_NUM >= 160000
+	ash_require_activity_attno(a_query_id, "query_id");
+#endif
 
 #if PG_VERSION_NUM >= 120000
 	slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsMinimalTuple);
@@ -1186,7 +1216,12 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 
 	rows = (ashActivityRow *) palloc(sizeof(ashActivityRow) * maxrows);
 
-	/* Pass 1: pull every backend into a transient array. */
+	/*
+	 * Pass 1: pull every backend into a transient array.  For sessions that
+	 * won't be sampled we only extract the four fields needed to resolve
+	 * blockers (pid, state, wait_event_type, leader_pid) and skip copying
+	 * query text or formatting client_addr.
+	 */
 	while (tuplestore_gettupleslot(tupstore, true, false, slot))
 	{
 		ashActivityRow *row;
@@ -1202,109 +1237,120 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 		row = &rows[nrows++];
 		memset(row, 0, sizeof(*row));
 
-		if (a_pid > 0)
-		{
-			value = slot_getattr(slot, a_pid, &isnull);
-			row->pid = isnull ? 0 : DatumGetInt32(value);
-		}
+		value = slot_getattr(slot, a_pid, &isnull);
+		row->pid = isnull ? 0 : DatumGetInt32(value);
+
 		if (a_leader_pid > 0)
 		{
 			value = slot_getattr(slot, a_leader_pid, &isnull);
 			row->leader_pid = isnull ? 0 : DatumGetInt32(value);
 		}
-		if (a_client_port > 0)
-		{
-			value = slot_getattr(slot, a_client_port, &isnull);
-			row->client_port = isnull ? 0 : DatumGetInt32(value);
-		}
-		if (a_datid > 0)
-		{
-			value = slot_getattr(slot, a_datid, &isnull);
-			row->datid = isnull ? InvalidOid : DatumGetObjectId(value);
-		}
-		if (a_usesysid > 0)
-		{
-			value = slot_getattr(slot, a_usesysid, &isnull);
-			row->usesysid = isnull ? InvalidOid : DatumGetObjectId(value);
-		}
-		if (a_backend_xid > 0)
-		{
-			value = slot_getattr(slot, a_backend_xid, &isnull);
-			row->backend_xid = isnull ? InvalidTransactionId
-				: DatumGetTransactionId(value);
-		}
-		if (a_backend_xmin > 0)
-		{
-			value = slot_getattr(slot, a_backend_xmin, &isnull);
-			row->backend_xmin = isnull ? InvalidTransactionId
-				: DatumGetTransactionId(value);
-		}
-		if (a_backend_start > 0)
-		{
-			value = slot_getattr(slot, a_backend_start, &isnull);
-			row->backend_start = isnull ? 0 : DatumGetTimestampTz(value);
-		}
-		if (a_xact_start > 0)
-		{
-			value = slot_getattr(slot, a_xact_start, &isnull);
-			row->xact_start = isnull ? 0 : DatumGetTimestampTz(value);
-		}
-		if (a_query_start > 0)
-		{
-			value = slot_getattr(slot, a_query_start, &isnull);
-			row->query_start = isnull ? 0 : DatumGetTimestampTz(value);
-		}
-		if (a_state_change > 0)
-		{
-			value = slot_getattr(slot, a_state_change, &isnull);
-			row->state_change = isnull ? 0 : DatumGetTimestampTz(value);
-		}
-		if (a_query_id > 0)
-		{
-			value = slot_getattr(slot, a_query_id, &isnull);
-			row->query_id = isnull ? 0 : (uint64) DatumGetInt64(value);
-		}
+
+		row->state = ash_activity_text(slot, a_state, "");
+		row->wait_event_type = ash_activity_text(slot, a_wetype, "CPU");
+
+		row->wanted = (row->pid > 0 && row->pid != my_pid) &&
+			((strcmp(row->state, "active") == 0) ||
+			 (track_idle && strcmp(row->state, "idle in transaction") == 0));
+		if (!row->wanted)
+			continue;
+
+		value = slot_getattr(slot, a_client_port, &isnull);
+		row->client_port = isnull ? 0 : DatumGetInt32(value);
+
+		value = slot_getattr(slot, a_datid, &isnull);
+		row->datid = isnull ? InvalidOid : DatumGetObjectId(value);
+
+		value = slot_getattr(slot, a_usesysid, &isnull);
+		row->usesysid = isnull ? InvalidOid : DatumGetObjectId(value);
+
+		value = slot_getattr(slot, a_backend_xid, &isnull);
+		row->backend_xid = isnull ? InvalidTransactionId
+			: DatumGetTransactionId(value);
+
+		value = slot_getattr(slot, a_backend_xmin, &isnull);
+		row->backend_xmin = isnull ? InvalidTransactionId
+			: DatumGetTransactionId(value);
+
+		value = slot_getattr(slot, a_backend_start, &isnull);
+		row->backend_start = isnull ? 0 : DatumGetTimestampTz(value);
+
+		value = slot_getattr(slot, a_xact_start, &isnull);
+		row->xact_start = isnull ? 0 : DatumGetTimestampTz(value);
+
+		value = slot_getattr(slot, a_query_start, &isnull);
+		row->query_start = isnull ? 0 : DatumGetTimestampTz(value);
+
+		value = slot_getattr(slot, a_state_change, &isnull);
+		row->state_change = isnull ? 0 : DatumGetTimestampTz(value);
+
+#if PG_VERSION_NUM >= 160000
+		value = slot_getattr(slot, a_query_id, &isnull);
+		row->query_id = isnull ? 0 : (uint64) DatumGetInt64(value);
+#endif
 
 		row->application_name = ash_activity_text(slot, a_appname, "");
-		row->state = ash_activity_text(slot, a_state, "");
 		row->top_level_query = ash_activity_text(slot, a_query, "");
-		row->wait_event_type = ash_activity_text(slot, a_wetype, "CPU");
 		row->wait_event = ash_activity_text(slot, a_we, "CPU");
 		row->client_hostname = ash_activity_text(slot, a_client_hostname, "");
 		row->backend_type = ash_activity_text(slot, a_backend_type, "");
 
-		/* client_addr is inet; render it via the type's own output function. */
+		/*
+		 * client_addr is inet; render it with text(inet) (F_TEXT_INET) so it
+		 * matches text(act.client_addr) from the SQL sampler (preserving /32,
+		 * /128).
+		 */
 		row->client_addr = "";
-		if (a_client_addr > 0)
+		value = slot_getattr(slot, a_client_addr, &isnull);
+		if (!isnull)
 		{
-			value = slot_getattr(slot, a_client_addr, &isnull);
-			if (!isnull)
-				row->client_addr =
-					DatumGetCString(OidFunctionCall1(F_INET_OUT, value));
+			if (!network_show_ready)
+			{
+				fmgr_info(F_TEXT_INET, &network_show_flinfo);
+				network_show_ready = true;
+			}
+			row->client_addr =
+				TextDatumGetCString(FunctionCall1(&network_show_flinfo, value));
 		}
 	}
 
 	/*
 	 * pg_blocking_pids() reports on a session's whole lock group (a parallel
 	 * leader and its workers) and finds nothing unless some member waits on a
-	 * heavyweight lock.  Note which groups have such a member, so the call is
-	 * made only where it can return something.  Without leader_pid (before
-	 * PostgreSQL 13) groups are unknown, and every session is asked.
+	 * heavyweight lock.  Note which groups have such a member (deduplicated),
+	 * so the call is made only where it can return something.  Without
+	 * leader_pid (before PostgreSQL 13) groups are unknown, and every session
+	 * is asked.
 	 */
 	lock_groups = (int *) palloc(sizeof(int) * Max(nrows, 1));
 	for (r = 0; r < nrows; r++)
+	{
 		if (strcmp(rows[r].wait_event_type, "Lock") == 0)
-			lock_groups[nlock_groups++] =
-				rows[r].leader_pid ? rows[r].leader_pid : rows[r].pid;
+		{
+			int			group = rows[r].leader_pid ? rows[r].leader_pid : rows[r].pid;
+			int			g;
+			bool		seen = false;
 
-	/* Pass 2: keep the sessions the old WHERE clause would have kept. */
+			for (g = 0; g < nlock_groups; g++)
+			{
+				if (lock_groups[g] == group)
+				{
+					seen = true;
+					break;
+				}
+			}
+			if (!seen)
+				lock_groups[nlock_groups++] = group;
+		}
+	}
+
+	/* Pass 2: store the sessions the old WHERE clause would have kept. */
 	for (r = 0; r < nrows; r++)
 	{
 		ashActivityRow *row = &rows[r];
-		bool		wanted;
 		int			blocker_pid;
 		int			blocker_count;
-		char	   *blocker_state;
+		const char *blocker_state;
 		char	   *datname;
 		char	   *usename;
 		procEntry  *pe;
@@ -1313,17 +1359,20 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 		uint64		queryid;
 		uint64		nested_queryid;
 
-		if (row->pid <= 0 || row->pid == my_pid)
-			continue;
-
-		wanted = (strcmp(row->state, "active") == 0) ||
-			(track_idle && strcmp(row->state, "idle in transaction") == 0);
-		if (!wanted)
+		if (!row->wanted)
 			continue;
 
 		blocker_pid = blocker_count = 0;
 		if (a_leader_pid <= 0)
-			ash_get_blockers(row->pid, &blocker_pid, &blocker_count);
+		{
+			if (!blocking_pids_ready)
+			{
+				fmgr_info(F_PG_BLOCKING_PIDS, &blocking_pids_flinfo);
+				blocking_pids_ready = true;
+			}
+			ash_get_blockers(&blocking_pids_flinfo, row->pid,
+							 &blocker_pid, &blocker_count);
+		}
 		else
 		{
 			int			group = row->leader_pid ? row->leader_pid : row->pid;
@@ -1332,7 +1381,13 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 			for (g = 0; g < nlock_groups; g++)
 				if (lock_groups[g] == group)
 				{
-					ash_get_blockers(row->pid, &blocker_pid, &blocker_count);
+					if (!blocking_pids_ready)
+					{
+						fmgr_info(F_PG_BLOCKING_PIDS, &blocking_pids_flinfo);
+						blocking_pids_ready = true;
+					}
+					ash_get_blockers(&blocking_pids_flinfo, row->pid,
+									 &blocker_pid, &blocker_count);
 					break;
 				}
 		}
@@ -1343,12 +1398,16 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 		/*
 		 * nested_queryid is what our parse hook recorded for the statement
 		 * the backend is executing right now, which may be nested inside a
-		 * function.  queryid is the top-level statement's id from
-		 * pg_stat_activity; without one (before PG 14, or with
-		 * compute_query_id = off) fall back to the hook's value.
+		 * function.  queryid matches upstream semantics: pg_stat_activity's
+		 * query_id from PostgreSQL 16 on, and the parse hook's value before
+		 * PostgreSQL 16.
 		 */
 		nested_queryid = (pe != NULL) ? pe->queryid : 0;
-		queryid = (row->query_id != 0) ? row->query_id : nested_queryid;
+#if PG_VERSION_NUM >= 160000
+		queryid = row->query_id;
+#else
+		queryid = nested_queryid;
+#endif
 
 		if (pe != NULL)
 		{
@@ -1398,6 +1457,7 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 	}
 
 	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(tupstore);
 	FreeExprContext(econtext, true);
 }
 
@@ -1490,8 +1550,6 @@ letswait:
 		StartTransactionCommand();
 		PushActiveSnapshot(GetTransactionSnapshot());
 
-		SPI_connect();
-
 		ash_schema = NULL;
 		pgss_schema = NULL;
 
@@ -1501,21 +1559,26 @@ letswait:
 			 * Only the pg_stat_statements history queries need our schema:
 			 * the sampler calls functions instead of naming our objects.
 			 * Without pgssh, ash_schema just records that the extension
-			 * exists, which PgSentinelHasBeenLoaded() has checked.
+			 * exists, which PgSentinelHasBeenLoaded() has checked, and we
+			 * skip SPI_connect() altogether.
 			 */
-			ash_schema = pgssh_enable
-				? quoted_extension_schema(EXTENSION_NAME, pgsentinel_loop_context)
-				: "";
-			/* Look it up now, so pgssh collection is skipped without it */
 			if (pgssh_enable)
+			{
+				SPI_connect();
+				ash_schema = quoted_extension_schema(EXTENSION_NAME,
+													 pgsentinel_loop_context);
+				/* Look it up now, so pgssh collection is skipped without it */
 				pgss_schema = quoted_extension_schema("pg_stat_statements",
 													  pgsentinel_loop_context);
-			if (ash_schema != NULL && pgss_schema != NULL)
-				api_version = installed_pgash_api_version(ash_schema);
+				if (ash_schema != NULL && pgss_schema != NULL)
+					api_version = installed_pgash_api_version(ash_schema);
+				SPI_finish();
+			}
+			else
+				ash_schema = "";
 		}
 
 		if (ash_schema == NULL) {
-			SPI_finish();
 			PopActiveSnapshot();
 			CommitTransactionCommand();
 			MemoryContextReset(pgsentinel_loop_context);
@@ -1531,7 +1594,6 @@ letswait:
 							   "pgsentinel_nx: collecting ASH sample");
 		ash_time = GetCurrentTimestamp();
 		ash_collect_sample(ash_time, ash_track_idle_trans, &gotactives);
-		SPI_finish();
 		PopActiveSnapshot();
 		CommitTransactionCommand();
 		pgstat_report_activity(STATE_IDLE, NULL);

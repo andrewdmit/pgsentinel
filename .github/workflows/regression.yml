@@ -60,7 +60,7 @@ jobs:
           pg_ctlcluster ${{ matrix.pg }} test restart
 
       - name: Run pgssh disabled sanity tests
-        run: make installcheck REGRESS=pgsentinel-disabled-test
+        run: make installcheck REGRESS=pgsentinel-disabled-test ISOLATION=
         working-directory: src
         env:
           DEB_BUILD_GNU_TYPE: 1
