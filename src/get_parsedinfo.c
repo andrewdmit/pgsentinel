@@ -21,8 +21,6 @@
 #include "access/hash.h"
 #include "funcapi.h"
 #include "utils/builtins.h"
-/* Reached indirectly before PostgreSQL 19; include it for the tuplestore API. */
-#include "utils/tuplestore.h"
 #include "commands/extension.h"
 #include "pgstat.h"
 #include "postmaster/autovacuum.h"
