@@ -14,7 +14,6 @@ else
 endif
 
 REGRESS = pgsentinel-upgrade-test pgsentinel-test
-ISOLATION = pgsentinel-blockers
 
 MODULE_big = pgsentinel_nx
 OBJS = $(patsubst %.c,%.o,$(wildcard ./*.c))
@@ -35,6 +34,13 @@ LDFLAGS_SL += $(filter -lm, $(LIBS))
 
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
+
+# Older Debian/Ubuntu postgresql-server-dev packages (PG <= 12) do not ship
+# pg_isolation_regress, so only register the isolation suite when it exists.
+ifneq ($(wildcard $(dir $(PGXS))../../src/test/isolation/pg_isolation_regress),)
+ISOLATION = pgsentinel-blockers
+endif
+
 include $(PGXS)
 
 # The worker samples only while the extension exists in pgsentinel.db_name,
