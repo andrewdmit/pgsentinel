@@ -33,6 +33,7 @@
 #include "funcapi.h"
 #include "optimizer/planner.h"
 #include "storage/shm_toc.h"
+#include "access/transam.h"
 #include "access/twophase.h"
 #include "parser/analyze.h"
 #include "parser/scansup.h"
@@ -73,6 +74,18 @@
  */
 #if PG_VERSION_NUM < 190000
 #define PG_SIG_IGN SIG_IGN
+#endif
+
+/* TYPALIGN_INT was introduced in PostgreSQL 13. */
+#ifndef TYPALIGN_INT
+#define TYPALIGN_INT 'i'
+#endif
+
+/* text(inet) is F_NETWORK_SHOW before PostgreSQL 12 and F_TEXT_INET from 12 on. */
+#ifdef F_TEXT_INET
+#define PGS_F_TEXT_INET F_TEXT_INET
+#else
+#define PGS_F_TEXT_INET F_NETWORK_SHOW
 #endif
 
 /* Handle privilege checking across PostgreSQL versions */
@@ -1296,9 +1309,8 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 		row->backend_type = ash_activity_text(slot, a_backend_type, "");
 
 		/*
-		 * client_addr is inet; render it with text(inet) (F_TEXT_INET) so it
-		 * matches text(act.client_addr) from the SQL sampler (preserving /32,
-		 * /128).
+		 * client_addr is inet; render it with text(inet) so it matches
+		 * text(act.client_addr) from the SQL sampler (preserving /32, /128).
 		 */
 		row->client_addr = "";
 		value = slot_getattr(slot, a_client_addr, &isnull);
@@ -1306,7 +1318,7 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 		{
 			if (!network_show_ready)
 			{
-				fmgr_info(F_TEXT_INET, &network_show_flinfo);
+				fmgr_info(PGS_F_TEXT_INET, &network_show_flinfo);
 				network_show_ready = true;
 			}
 			row->client_addr =
