@@ -56,7 +56,6 @@
  */
 #include "executor/executor.h"
 #include "executor/tuptable.h"
-#include "utils/tuplestore.h"
 #include "utils/array.h"
 #include "utils/fmgroids.h"
 /*
@@ -120,7 +119,7 @@ typedef enum pgashVersion
 /* Entry point of library loading */
 void _PG_init(void);
 void _PG_fini(void);
-PGDLLEXPORT void pgsentinel_main(Datum);
+PGDLLEXPORT void pgsentinel_main_nx(Datum);
 
 /* Signal handling */
 static volatile sig_atomic_t got_sigterm = false;
@@ -1119,9 +1118,10 @@ ash_run_pg_stat_get_activity(ExprContext **econtext, TupleDesc *tupdesc)
  * of what we store matches the old SQL sampler so pg_active_session_history is
  * unchanged.
  */
-static void
-ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
+static TimestampTz
+ash_collect_sample(bool track_idle, bool *gotactives)
 {
+	TimestampTz		ash_time;
 	ExprContext	   *econtext = NULL;
 	Tuplestorestate *tupstore;
 	TupleDesc		tupdesc = NULL;
@@ -1162,13 +1162,12 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 
 	tupstore = ash_run_pg_stat_get_activity(&econtext, &tupdesc);
 	if (tupstore == NULL || tupdesc == NULL)
-	{
-		if (tupstore != NULL)
-			tuplestore_end(tupstore);
-		if (econtext != NULL)
-			FreeExprContext(econtext, true);
-		return;
-	}
+		elog(FATAL, "pg_stat_get_activity did not return a materialized result");
+	/*
+	 * Capture ash_time after pg_stat_get_activity() returns so ash_time is
+	 * never earlier than query_start / state_change of any sampled session.
+	 */
+	ash_time = GetCurrentTimestamp();
 
 	a_datid = ash_activity_attno(tupdesc, "datid", OIDOID);
 	a_pid = ash_activity_attno(tupdesc, "pid", INT4OID);
@@ -1471,10 +1470,11 @@ ash_collect_sample(TimestampTz ash_time, bool track_idle, bool *gotactives)
 	ExecDropSingleTupleTableSlot(slot);
 	tuplestore_end(tupstore);
 	FreeExprContext(econtext, true);
+	return ash_time;
 }
 
 void
-pgsentinel_main(Datum main_arg)
+pgsentinel_main_nx(Datum main_arg)
 {
 	MemoryContext pgsentinel_loop_context;
 	MemoryContext saved_context;
@@ -1604,8 +1604,7 @@ letswait:
 		 */
 		pgstat_report_activity(STATE_RUNNING,
 							   "pgsentinel_nx: collecting ASH sample");
-		ash_time = GetCurrentTimestamp();
-		ash_collect_sample(ash_time, ash_track_idle_trans, &gotactives);
+		ash_time = ash_collect_sample(ash_track_idle_trans, &gotactives);
 		PopActiveSnapshot();
 		CommitTransactionCommand();
 		pgstat_report_activity(STATE_IDLE, NULL);
@@ -1810,9 +1809,9 @@ _PG_init(void)
 	worker.bgw_start_time = BgWorkerStart_ConsistentState;
 #if PG_VERSION_NUM >= 100000
 	sprintf(worker.bgw_library_name, "pgsentinel_nx");
-	sprintf(worker.bgw_function_name, "pgsentinel_main");
+	sprintf(worker.bgw_function_name, "pgsentinel_main_nx");
 #else
-	worker.bgw_main = pgsentinel_main;
+	worker.bgw_main = pgsentinel_main_nx;
 #endif
 	snprintf(worker.bgw_name, BGW_MAXLEN, "%s", worker_name);
 	/* Wait ash_restart_wait_time seconds for restart before crash */
